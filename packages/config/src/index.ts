@@ -35,6 +35,7 @@ import { configPath, envValue } from "./paths.js";
 import { DEFAULT_MODELS, presetProvider, TRANSCRIPTION_PRESETS } from "./presets.js";
 import {
   describeIssues,
+  isHttpUrl,
   KEYED_TRANSCRIPTION_KINDS,
   LOCAL_TRANSCRIPTION_MODELS,
   MODEL_PRESETS,
@@ -230,6 +231,12 @@ function transcriptionBase(draft: { kind?: StoredTranscriptionKind; baseUrl?: st
   return undefined;
 }
 
+const OPENAI_COMPATIBLE_TRANSCRIPTION_KINDS: ReadonlySet<StoredTranscriptionKind> = new Set([
+  "openai",
+  "groq",
+  "openai-compatible",
+]);
+
 function mergeTranscription(stored: StoredTranscription | undefined, env: NodeJS.ProcessEnv) {
   const envKind = envValue(env, "CLIPY_TRANSCRIBE");
   const envKey = envValue(env, "CLIPY_TRANSCRIBE_API_KEY");
@@ -252,20 +259,22 @@ function mergeTranscription(stored: StoredTranscription | undefined, env: NodeJS
     kindSource = "env:CLIPY_TRANSCRIBE";
   }
   if (envBase) {
-    if (envKind && !["openai", "groq", "openai-compatible"].includes(envKind)) {
+    if (envKind && !OPENAI_COMPATIBLE_TRANSCRIPTION_KINDS.has(draft.kind)) {
       throw new ConfigError(`CLIPY_TRANSCRIBE_BASE_URL only applies to OpenAI-compatible transcription, not ${envKind}.`);
     }
-    // A different endpoint never inherits the saved key. The model name is kept.
-    const sameEndpoint = sameUrl(envBase, transcriptionBase(draft));
-    if (!sameEndpoint) {
-      if (draft.apiKey) notes.push("saved transcription key not used: CLIPY_TRANSCRIBE_BASE_URL changed the endpoint");
-      // A new endpoint replaces a preset selection. An already custom kind stays custom.
-      if (draft.kind !== "openai-compatible") kindSource = "env:CLIPY_TRANSCRIBE_BASE_URL";
+    if (OPENAI_COMPATIBLE_TRANSCRIPTION_KINDS.has(draft.kind)) {
+      // A different endpoint never inherits the saved key. The model name is kept.
+      const sameEndpoint = sameUrl(envBase, transcriptionBase(draft));
+      if (!sameEndpoint) {
+        if (draft.apiKey) notes.push("saved transcription key not used: CLIPY_TRANSCRIBE_BASE_URL changed the endpoint");
+        // A new endpoint replaces a preset selection. An already custom kind stays custom.
+        if (draft.kind !== "openai-compatible") kindSource = "env:CLIPY_TRANSCRIBE_BASE_URL";
+      }
+      const model = draft.model ?? defaultTranscriptionModel(draft.kind);
+      draft = sameEndpoint
+        ? { kind: "openai-compatible", baseUrl: envBase, apiKey: draft.apiKey, model }
+        : { kind: "openai-compatible", baseUrl: envBase, model: draft.model };
     }
-    const model = draft.model ?? defaultTranscriptionModel(draft.kind);
-    draft = sameEndpoint
-      ? { kind: "openai-compatible", baseUrl: envBase, apiKey: draft.apiKey, model }
-      : { kind: "openai-compatible", baseUrl: envBase, model: draft.model };
   }
   if (envKey) draft.apiKey = envKey;
   if (envModel) {
@@ -273,11 +282,12 @@ function mergeTranscription(stored: StoredTranscription | undefined, env: NodeJS
     modelSource = "env:CLIPY_TRANSCRIBE_MODEL";
   }
 
+  const usesBaseUrl = OPENAI_COMPATIBLE_TRANSCRIPTION_KINDS.has(draft.kind);
   const usesKey = draft.kind !== "none" && draft.kind !== "local";
   const usesModel = draft.kind !== "none" && (draft.model || draft.kind === "local" || defaultTranscriptionModel(draft.kind));
   const sources: ConfigExplanation["transcription"] = {
     kind: kindSource,
-    baseUrl: fieldSource("CLIPY_TRANSCRIBE_BASE_URL", envBase, draft.baseUrl, Boolean(transcriptionBase(draft))),
+    baseUrl: usesBaseUrl ? fieldSource("CLIPY_TRANSCRIBE_BASE_URL", envBase, draft.baseUrl, Boolean(transcriptionBase(draft))) : null,
     model: usesModel ? modelSource : null,
     apiKey: usesKey ? fieldSource("CLIPY_TRANSCRIBE_API_KEY", envKey, draft.apiKey) : null,
   };
@@ -289,6 +299,7 @@ function resolveTranscription(stored: StoredTranscription | undefined, env: Node
   const envKind = envValue(env, "CLIPY_TRANSCRIBE");
   const envKey = envValue(env, "CLIPY_TRANSCRIBE_API_KEY");
   const envModel = envValue(env, "CLIPY_TRANSCRIBE_MODEL");
+  const envBase = envValue(env, "CLIPY_TRANSCRIBE_BASE_URL");
   const hostedKinds = TRANSCRIPTION_KINDS.filter((kind) => kind !== "none" && kind !== "local").join(", ");
   const needKey = (who: string) =>
     new ConfigError(
@@ -309,12 +320,22 @@ function resolveTranscription(stored: StoredTranscription | undefined, env: Node
             `Transcription is disabled ("none") in the config file (${path}). Set CLIPY_TRANSCRIBE to "local" or a hosted provider to use CLIPY_TRANSCRIBE_MODEL.`,
           );
         }
+        if (envBase) {
+          throw new ConfigError(
+            `Transcription is disabled ("none") in the config file (${path}). Set CLIPY_TRANSCRIBE to "openai-compatible" to use CLIPY_TRANSCRIBE_BASE_URL.`,
+          );
+        }
       }
       return { kind: "none" };
     case "local": {
       if (envKey) {
         throw new ConfigError(
           `Local transcription does not use an API key. Set CLIPY_TRANSCRIBE to a hosted provider (${hostedKinds}) to use CLIPY_TRANSCRIBE_API_KEY (config file: ${path}).`,
+        );
+      }
+      if (envBase) {
+        throw new ConfigError(
+          `Local transcription does not use CLIPY_TRANSCRIBE_BASE_URL. Set CLIPY_TRANSCRIBE to "openai-compatible" to use it (config file: ${path}).`,
         );
       }
       const model = draft.model ?? "english-fast";
@@ -337,6 +358,9 @@ function resolveTranscription(stored: StoredTranscription | undefined, env: Node
           `OpenAI-compatible transcription needs a base URL. Set CLIPY_TRANSCRIBE_BASE_URL or "transcription.baseUrl" (config file: ${path}).`,
         );
       }
+      if (!isHttpUrl(draft.baseUrl)) {
+        throw new ConfigError(`The transcription base URL must be an http:// or https:// URL (config file: ${path}).`);
+      }
       if (!draft.model) {
         throw new ConfigError(
           `OpenAI-compatible transcription needs a model name. Set CLIPY_TRANSCRIBE_MODEL or "transcription.model" (config file: ${path}).`,
@@ -345,6 +369,11 @@ function resolveTranscription(stored: StoredTranscription | undefined, env: Node
       return { kind: "openai-compatible", baseUrl: draft.baseUrl, apiKey: draft.apiKey ?? "", model: draft.model };
     }
     default: {
+      if (envBase) {
+        throw new ConfigError(
+          `CLIPY_TRANSCRIBE_BASE_URL only applies to OpenAI-compatible transcription, not ${draft.kind}. Set CLIPY_TRANSCRIBE to "openai-compatible" to use it (config file: ${path}).`,
+        );
+      }
       if (!draft.apiKey) throw needKey(draft.kind);
       return draft.model
         ? { kind: draft.kind, apiKey: draft.apiKey, model: draft.model }

@@ -240,6 +240,46 @@ describe("transcription presets", () => {
     });
   });
 
+  it("requires CLIPY_TRANSCRIBE for CLIPY_TRANSCRIBE_BASE_URL when the provider is not OpenAI-compatible, and validates URLs", () => {
+    const empty = { CLIPY_LOCAL_CONFIG: join(dir, "absent.json") };
+    const missingFileBaseErr = errorOf(() => loadConfig({ ...empty, CLIPY_TRANSCRIBE_BASE_URL: "http://127.0.0.1:8000/v1" }));
+    expect(missingFileBaseErr.message).toContain("CLIPY_TRANSCRIBE");
+    expect(missingFileBaseErr.message).toContain("CLIPY_TRANSCRIBE_BASE_URL");
+
+    expect(
+      loadConfig({
+        ...empty,
+        CLIPY_TRANSCRIBE: "openai-compatible",
+        CLIPY_TRANSCRIBE_BASE_URL: "http://127.0.0.1:8000/v1",
+        CLIPY_TRANSCRIBE_MODEL: "whisper-1",
+      }).transcription,
+    ).toEqual({
+      kind: "openai-compatible",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      apiKey: "",
+      model: "whisper-1",
+    });
+
+    saveConfig({ transcription: { kind: "deepgram", apiKey: "dg-file", model: "nova-3" } }, env);
+    const savedKeyedErr = errorOf(() => loadConfig({ ...env, CLIPY_TRANSCRIBE_BASE_URL: "http://127.0.0.1:8000/v1" }));
+    expect(savedKeyedErr.message).toContain("CLIPY_TRANSCRIBE_BASE_URL");
+    expect(savedKeyedErr.message).toContain("deepgram");
+    expect(savedKeyedErr.message).not.toContain("dg-file");
+    expect(explainConfig({ ...env, CLIPY_TRANSCRIBE_BASE_URL: "http://127.0.0.1:8000/v1" })).toEqual({
+      model: { preset: "default", baseUrl: null, model: null, apiKey: null },
+      transcription: { kind: "file", baseUrl: null, model: "file", apiKey: "file" },
+      notes: [],
+    });
+
+    for (const badUrl of ["not-a-url", "file:///etc/passwd"]) {
+      expect(
+        errorOf(() =>
+          loadConfig({ ...empty, CLIPY_TRANSCRIBE: "openai-compatible", CLIPY_TRANSCRIBE_BASE_URL: badUrl, CLIPY_TRANSCRIBE_MODEL: "whisper-1" }),
+        ).message,
+      ).toMatch(/http:\/\/ or https:\/\//);
+    }
+  });
+
   it("refuses CLIPY_TRANSCRIBE_BASE_URL with a keyed provider, without showing the key", () => {
     for (const kind of ["deepgram", "assemblyai", "elevenlabs", "gemini"]) {
       const error = errorOf(() =>
@@ -306,6 +346,10 @@ describe("transcription presets", () => {
     const savedNoneLocalModelErr = errorOf(() => loadConfig({ ...env, CLIPY_TRANSCRIBE_MODEL: "english-fast" }));
     expect(savedNoneLocalModelErr.message).toContain("CLIPY_TRANSCRIBE");
 
+    const savedNoneBaseErr = errorOf(() => loadConfig({ ...env, CLIPY_TRANSCRIBE_BASE_URL: "http://127.0.0.1:8000/v1" }));
+    expect(savedNoneBaseErr.message).toContain("CLIPY_TRANSCRIBE");
+    expect(savedNoneBaseErr.message).toContain("CLIPY_TRANSCRIBE_BASE_URL");
+
     // Explicit CLIPY_TRANSCRIBE=local with an API key
     const explicitLocalKeyErr = errorOf(() => loadConfig({ ...missing, CLIPY_TRANSCRIBE: "local", CLIPY_TRANSCRIBE_API_KEY: secret }));
     expect(explicitLocalKeyErr.message).toContain("CLIPY_TRANSCRIBE");
@@ -346,7 +390,14 @@ describe("explainConfig", () => {
     });
 
     saveConfig({ model: null, transcription: { kind: "none" } }, env);
-    expect(explainConfig({ ...env, CLIPY_TRANSCRIBE_API_KEY: "unused", CLIPY_TRANSCRIBE_MODEL: "unused" })).toEqual({
+    expect(
+      explainConfig({
+        ...env,
+        CLIPY_TRANSCRIBE_API_KEY: "unused",
+        CLIPY_TRANSCRIBE_MODEL: "unused",
+        CLIPY_TRANSCRIBE_BASE_URL: "http://127.0.0.1:8000/v1",
+      }),
+    ).toEqual({
       model: { preset: "file", baseUrl: null, model: null, apiKey: null },
       transcription: { kind: "file", baseUrl: null, model: null, apiKey: null },
       notes: [],
